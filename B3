@@ -1,0 +1,167 @@
+import os
+import sentencepiece as spm
+import fasttext
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.model_selection import train_test_split
+import chardet
+
+with open("real.txt", "rb") as f:
+    raw = f.read()
+
+enc = chardet.detect(raw)['encoding']
+print("Detected encoding:", enc)
+
+with open("real.txt", "r", encoding=enc, errors="ignore") as f, \
+     open("real_utf8.txt", "w", encoding="utf-8") as out:
+    for line in f:
+        out.write(line)
+
+print("✔ real_utf8.txt saved.")
+
+with open("real_utf8.txt", "r", encoding="utf-8") as f, \
+     open("corpus.txt", "w", encoding="utf-8") as out:
+    next(f)
+    for line in f:
+        text = line.split("\t")[1].strip()
+        out.write(text + "\n")
+
+print("✔ corpus ready.")
+
+VOCAB_SIZE = 2000
+
+spm.SentencePieceTrainer.train(
+    input="corpus.txt",
+    model_prefix="spm",
+    vocab_size=VOCAB_SIZE,
+    model_type='bpe',
+    character_coverage=1.0
+)
+
+print("✔ SentencePiece tokenizer trained.")
+
+if not os.path.exists("cc.ko.300.bin"):
+    print("Downloading FastText Korean vectors...")
+    !wget https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.ko.300.bin.gz
+    !gunzip cc.ko.300.bin.gz
+print("✔ FastText ready.")
+
+sp = spm.SentencePieceProcessor()
+sp.load("spm.model")
+
+def read_real():
+    x, y = [], []
+    with open("real_utf8.txt", "r", encoding="utf-8") as f:
+        next(f)
+        for line in f:
+            label, text = line.split("\t")
+            y.append(label.strip())
+            x.append(sp.encode(text.strip(), out_type=str))
+    return x, y
+
+x, y = read_real()
+
+x_train, x_temp, y_train, y_temp = train_test_split(x, y, test_size=0.2)
+x_dev, x_test, y_dev, y_test = train_test_split(x_temp, y_temp, test_size=0.5)
+
+print("Train:", len(x_train), "Dev:", len(x_dev), "Test:", len(x_test))
+
+all_tokens = sorted(list(set(sum(x_train + x_dev + x_test, []))))
+word_to_idx = {w: i for i, w in enumerate(all_tokens)}
+idx_to_word = {i: w for w, i in word_to_idx.items()}
+
+VOCAB_SIZE = len(all_tokens)
+print("Total vocab:", VOCAB_SIZE)
+
+ft = fasttext.load_model("cc.ko.300.bin")
+WORD_DIM = 300
+
+embedding_matrix = []
+for w in all_tokens:
+    embedding_matrix.append(ft.get_word_vector(w))
+
+embedding_matrix.append(np.random.uniform(-0.01, 0.01, WORD_DIM))
+embedding_matrix.append(np.zeros(WORD_DIM))
+
+embedding_matrix = np.array(embedding_matrix, dtype="float32")
+
+PAD_IDX = VOCAB_SIZE + 1
+UNK_IDX = VOCAB_SIZE
+
+class TextCNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Embedding(VOCAB_SIZE + 2, WORD_DIM, padding_idx=PAD_IDX)
+        self.embedding.weight.data.copy_(torch.tensor(embedding_matrix))
+
+        self.conv1 = nn.Conv1d(1, 100, WORD_DIM * 3, stride=WORD_DIM)
+        self.conv2 = nn.Conv1d(1, 100, WORD_DIM * 4, stride=WORD_DIM)
+        self.conv3 = nn.Conv1d(1, 100, WORD_DIM * 5, stride=WORD_DIM)
+
+        self.fc = nn.Linear(300, 5)
+
+    def conv_block(self, x, conv):
+        h = F.relu(conv(x))
+        h = F.max_pool1d(h, h.size(2))
+        return h.squeeze(2)
+
+    def forward(self, x):
+        x = self.embedding(x)
+        x = x.view(x.size(0), 1, -1)
+
+        h1 = self.conv_block(x, self.conv1)
+        h2 = self.conv_block(x, self.conv2)
+        h3 = self.conv_block(x, self.conv3)
+
+        h = torch.cat([h1, h2, h3], 1)
+        return self.fc(h)
+
+def to_idx(sent):
+    return [word_to_idx.get(w, UNK_IDX) for w in sent]
+
+max_len = max(len(s) for s in x_train + x_dev + x_test)
+
+def pad(batch):
+    return [s + [PAD_IDX] * (max_len - len(s)) for s in batch]
+
+model = TextCNN().cuda()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.0005)
+criterion = nn.CrossEntropyLoss()
+
+def run_batch(xb, yb):
+    xb = torch.tensor(xb).long().cuda()
+    yb = torch.tensor(yb).long().cuda()
+    optimizer.zero_grad()
+    pred = model(xb)
+    loss = criterion(pred, yb)
+    loss.backward()
+    optimizer.step()
+    return loss.item()
+
+def accuracy(xb, yb):
+    xb = torch.tensor(xb).long().cuda()
+    pred = model(xb).argmax(1).cpu().numpy()
+    return (pred == np.array(yb)).mean()
+
+train_x = pad([to_idx(s) for s in x_train])
+dev_x   = pad([to_idx(s) for s in x_dev])
+test_x  = pad([to_idx(s) for s in x_test])
+
+train_y = [int(v)-1 for v in y_train]
+dev_y   = [int(v)-1 for v in y_dev]
+test_y  = [int(v)-1 for v in y_test]
+
+print("Start training...")
+
+for epoch in range(8):
+    total_loss = 0
+    for i in range(0, len(train_x), 32):
+        loss = run_batch(train_x[i:i+32], train_y[i:i+32])
+        total_loss += loss
+
+    dev_acc = accuracy(dev_x, dev_y)
+    print(f"[Epoch {epoch+1}] loss={total_loss:.3f} / dev_acc={dev_acc:.3f}")
+
+print("Test accuracy:", accuracy(test_x, test_y))
